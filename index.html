@@ -2031,6 +2031,29 @@
                     <span id="catBudgetPct" class="text-[10px] font-bold text-slate-400 ltr-num">0%</span>
                 </div>
             </div>
+            <!-- Prev-month leftover / overrun policy -->
+            <div id="carryOverPolicyPanel" class="mx-4 mt-2 mb-1 bg-white rounded-2xl p-3 border border-slate-100">
+                <p class="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">יתרה או חריגה מחודש קודם</p>
+                <div class="space-y-1.5">
+                    <label class="flex items-center gap-2 cursor-pointer select-none">
+                        <input type="radio" name="carryOverMode" value="reset" onchange="window.onCarryOverModeChange('reset')" class="border-slate-300 text-blue-600 focus:ring-blue-500">
+                        <span class="text-xs font-bold text-slate-600">מתאפסת</span>
+                    </label>
+                    <label class="flex items-center gap-2 cursor-pointer select-none">
+                        <input type="radio" name="carryOverMode" value="to_category" onchange="window.onCarryOverModeChange('to_category')" class="border-slate-300 text-blue-600 focus:ring-blue-500">
+                        <span class="text-xs font-bold text-slate-600">עוברת לקטגוריה</span>
+                    </label>
+                    <div id="carryOverCatWrap" class="hidden pr-6">
+                        <select id="carryOverCatSelect" onchange="window.onCarryOverCatChange()" class="w-full mt-0.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 outline-none focus:border-blue-400">
+                        </select>
+                    </div>
+                    <label class="flex items-center gap-2 cursor-pointer select-none">
+                        <input type="radio" name="carryOverMode" value="proportional" onchange="window.onCarryOverModeChange('proportional')" class="border-slate-300 text-blue-600 focus:ring-blue-500">
+                        <span class="text-xs font-bold text-slate-600">מתחלקת באופן יחסי בין הקטגוריות</span>
+                    </label>
+                </div>
+                <p class="text-[10px] text-slate-400 mt-2 leading-relaxed">התקציב היומי לא משתנה — רק המאזן ההתחלתי של הקטגוריות בחודש הבא.</p>
+            </div>
             <div id="categoriesList" class="overflow-y-auto flex-1 p-4 space-y-2"></div>
             <div class="p-4 border-t border-slate-100">
                 <button onclick="window.startInlineAdd()" class="w-full bg-blue-600 text-white font-bold py-3 rounded-2xl text-sm flex items-center justify-center gap-2">
@@ -2129,7 +2152,7 @@
                         <span class="text-slate-400 font-bold text-sm">₪</span>
                         <input type="number" inputmode="decimal" id="catEditBudget" placeholder="0" class="flex-1 bg-transparent border-none outline-none font-bold text-slate-800 text-sm">
                     </div>
-                    <p id="catEditRemainderHint" class="hidden text-[10px] text-slate-400 mt-1.5 leading-relaxed">התקציב = מה שנשאר מהשוטף אחרי שאר הקטגוריות, עם התחשבות במאזן ובחריגות קצב.</p>
+                    <p id="catEditRemainderHint" class="hidden text-[10px] text-slate-400 mt-1.5 leading-relaxed">התקציב = מה שנשאר מהשוטף אחרי שאר הקטגוריות (בלי יתרה או חריגה מחודש קודם).</p>
                 </div>
                 <!-- Color picker -->
                 <div>
@@ -2457,6 +2480,8 @@
         state.budget = { incomes: [], fixed: [], annual: [], g4: 0, startDate: '' };
         state.goals = [];
         state.remainderCatIds = new Set();
+        state.carryOverMode = 'reset';
+        state.carryOverCatId = null;
         state.osh = { enabled: false, preSalaryBalance: null, salaryDay: null, creditDay: null };
         window.toggleSettings(); // close settings
         document.getElementById('loginScreen').classList.remove('hidden');
@@ -3150,6 +3175,9 @@
         },
         expenseCategories: (v => Array.isArray(v) ? v : [])(safeJsonParse(localStorage.getItem('expense_categories'), [])),
         remainderCatIds: new Set(),   // expense categories marked as "כל השאר"
+        // Prev-cycle leftover/overrun policy: reset | to_category | proportional
+        carryOverMode: 'reset',
+        carryOverCatId: null,
         activeCategoryFilter: null,  // null = show all
         selectedTxIds: new Set(),     // for bulk categorization
         categoriesCollapsed: localStorage.getItem('categoriesCollapsed') === 'true',
@@ -3473,6 +3501,12 @@
         return !!(state.remainderCatIds && state.remainderCatIds.has(String(catId)));
     }
 
+    const CARRY_OVER_MODES = ['reset', 'to_category', 'proportional'];
+
+    function normalizeCarryOverMode(mode) {
+        return CARRY_OVER_MODES.includes(mode) ? mode : 'reset';
+    }
+
     async function persistCatRemainder(catId, enabled) {
         if (!catId) return;
         const key = '__cat_remainder__:' + catId;
@@ -3488,19 +3522,59 @@
         }
     }
 
+    async function persistCarryOverSettings(mode, catId) {
+        const m = normalizeCarryOverMode(mode);
+        state.carryOverMode = m;
+        state.carryOverCatId = (m === 'to_category' && catId) ? String(catId) : null;
+        await persistSystemRow('__carry_over_mode__', m, 1);
+        if (state.carryOverCatId) {
+            await persistSystemRow('__carry_over_cat__', state.carryOverCatId, 1);
+        } else if (sbClient && USER_TOKEN) {
+            await sbClient.from('budget_settings').delete()
+                .eq('user_token', USER_TOKEN)
+                .eq('category_name', '__carry_over_cat__');
+        }
+    }
+
+    /** Apply loaded rows / migrate defaults for prev-month leftover policy. */
+    function applyCarryOverFromRows(rawRows, remainderIds) {
+        let mode = null;
+        let catId = null;
+        (rawRows || []).forEach(r => {
+            const cname = r && r.category_name;
+            if (cname === '__carry_over_mode__') {
+                mode = normalizeCarryOverMode(r.parent_group || '');
+            } else if (cname === '__carry_over_cat__') {
+                const id = r.parent_group || '';
+                if (id) catId = String(id);
+            }
+        });
+        if (!mode) {
+            // Migration: existing "כל השאר" users keep carry going to that category
+            const rem = (remainderIds && remainderIds.length) ? remainderIds : [...(state.remainderCatIds || [])];
+            if (rem.length > 0) {
+                mode = 'to_category';
+                catId = String(rem[0]);
+            } else {
+                mode = 'reset';
+                catId = null;
+            }
+        }
+        state.carryOverMode = mode;
+        state.carryOverCatId = (mode === 'to_category' && catId) ? String(catId) : null;
+    }
+
     // Effective monthly budgets for שוטף categories (supports "כל השאר").
+    // "כל השאר" = unallocated g4 only. Prev-cycle leftover/overrun is a separate
+    // starting-balance offset (carryShares) per carryOverMode.
     // spentByCatId: { [catId]: spentInCurrentCycle }
     function computeCurrentCategoryBudgets(spentByCatId) {
         const cats = state.expenseCategories || [];
-        const spentMap = spentByCatId || {};
         const cycleNow = new Date();
         const cycleDates = getCurrentCycleDates(cycleNow, state.budget.cycleStartDay || 1);
-        const cycleTotalDays = getCycleLengthDays(cycleDates.startDate, cycleDates.endDate);
-        const cycleDayNum = getCycleDayNumber(cycleNow, cycleDates.startDate, cycleTotalDays);
 
         const monthlyG4 = safeParseFloat(state.budget.g4) || 0;
         let fixedSum = 0;
-        let paceDeficit = 0;
         const remainderIds = [];
 
         cats.forEach(cat => {
@@ -3512,10 +3586,6 @@
             const budget = safeParseFloat(cat.monthly_budget || 0);
             if (!(budget > 0)) return;
             fixedSum += budget;
-            const spent = Math.round(safeParseFloat(spentMap[id] || spentMap[cat.id] || 0));
-            const pacedSoFar = Math.round(budget / cycleTotalDays) * cycleDayNum;
-            const catBalance = pacedSoFar - spent;
-            if (catBalance < 0) paceDeficit += -catBalance;
         });
 
         let carryIn = 0;
@@ -3525,7 +3595,7 @@
             try { carryIn = calculateBalanceAsOf(prevEnd); } catch (e) { carryIn = 0; }
         }
 
-        const rawPool = monthlyG4 - fixedSum + carryIn - paceDeficit;
+        const rawPool = monthlyG4 - fixedSum;
         // "כל השאר" budget never goes negative — floor at 0
         const pool = Math.max(0, rawPool);
         const n = remainderIds.length;
@@ -3535,7 +3605,36 @@
             const id = String(cat.id);
             budgets[id] = isRemainderCat(id) ? each : (safeParseFloat(cat.monthly_budget || 0) || 0);
         });
-        return { budgets, pool, carryIn, paceDeficit, fixedSum, remainderCount: n, monthlyG4, rawPool };
+
+        const carryShares = {};
+        cats.forEach(cat => { carryShares[String(cat.id)] = 0; });
+        const mode = normalizeCarryOverMode(state.carryOverMode);
+        if (mode === 'to_category') {
+            let target = state.carryOverCatId ? String(state.carryOverCatId) : null;
+            if (!target || !cats.some(c => String(c.id) === target)) {
+                target = cats.length ? String(cats[0].id) : null;
+            }
+            if (target) carryShares[target] = carryIn;
+        } else if (mode === 'proportional') {
+            let weightSum = 0;
+            cats.forEach(cat => {
+                const b = safeParseFloat(budgets[String(cat.id)] || 0);
+                if (b > 0) weightSum += b;
+            });
+            if (weightSum > 0 && carryIn !== 0) {
+                cats.forEach(cat => {
+                    const id = String(cat.id);
+                    const b = safeParseFloat(budgets[id] || 0);
+                    if (b > 0) carryShares[id] = carryIn * (b / weightSum);
+                });
+            }
+        }
+        // mode === 'reset' → all shares stay 0
+
+        return {
+            budgets, pool, carryIn, carryShares, paceDeficit: 0,
+            fixedSum, remainderCount: n, monthlyG4, rawPool, carryOverMode: mode
+        };
     }
 
     function getCurrentCycleSpentByCatId() {
@@ -4753,6 +4852,14 @@
                     state.remainderCatIds.add(cname.slice('__cat_remainder__:'.length));
                 }
             });
+            const hadCarryModeRow = (rawRows || []).some(r => r && r.category_name === '__carry_over_mode__');
+            applyCarryOverFromRows(rawRows, [...state.remainderCatIds]);
+            // Persist migrated default once so next load is explicit
+            if (!hadCarryModeRow && sbClient && USER_TOKEN) {
+                persistCarryOverSettings(state.carryOverMode, state.carryOverCatId).catch(e =>
+                    console.warn('carry-over migrate:', e)
+                );
+            }
 
             localStorage.setItem('cached_g4', state.budget.g4.toString());
             localStorage.setItem('cached_start_date', state.budget.startDate);
@@ -7680,6 +7787,7 @@
         if (!summarySection || !strip) return;
         strip.innerHTML = '';
         window._currentCatEffBudgets = null;
+        window._currentCatCarryShares = null;
 
         const filter = state.mainViewFilter;
 
@@ -7868,6 +7976,7 @@
             }
             // stash for row render below
             window._currentCatEffBudgets = currentEff ? currentEff.budgets : null;
+            window._currentCatCarryShares = currentEff ? currentEff.carryShares : null;
         }
 
         let visibleIdx = 0;
@@ -8138,9 +8247,11 @@
                     type === 'income' ? spent < budget : (spent > budget || (!(budget > 0) && spent > 0))
                 );
                 const pacedSoFar = showBudgetMetrics ? Math.round(budget / cycleTotalDays) * cycleDayNum : 0;
-                let catBalance = Math.round(pacedSoFar - spent);
-                // "כל השאר" balance never goes negative — floor at 0
-                if (isRemCat && catBalance < 0) catBalance = 0;
+                const carryShare = (type === 'current' && window._currentCatCarryShares)
+                    ? safeParseFloat(window._currentCatCarryShares[String(catId)] || 0)
+                    : 0;
+                // Starting balance offset from prev-cycle leftover/overrun; daily budget unchanged
+                let catBalance = Math.round(pacedSoFar - spent + carryShare);
                 const catBalanceStr = `${catBalance < 0 ? '-₪' : '₪'}${Math.abs(catBalance).toLocaleString()}`;
                 
                 const filterId = type === 'current' ? catId : 'budget:' + catId;
@@ -8378,6 +8489,69 @@
         if (o) { o.classList.remove('opacity-100'); setTimeout(() => o.classList.add('hidden'), 300); }
     };
 
+    function syncCarryOverPolicyUI() {
+        const mode = normalizeCarryOverMode(state.carryOverMode);
+        document.querySelectorAll('input[name="carryOverMode"]').forEach(r => {
+            r.checked = r.value === mode;
+        });
+        const wrap = document.getElementById('carryOverCatWrap');
+        const sel = document.getElementById('carryOverCatSelect');
+        if (wrap) wrap.classList.toggle('hidden', mode !== 'to_category');
+        if (sel) {
+            const cats = state.expenseCategories || [];
+            const prev = state.carryOverCatId ? String(state.carryOverCatId) : '';
+            sel.innerHTML = cats.length
+                ? cats.map(c => {
+                    const id = String(c.id);
+                    const label = c.name || c.category_name || id;
+                    return `<option value="${id}" ${id === prev ? 'selected' : ''}>${label}</option>`;
+                }).join('')
+                : '<option value="">אין קטגוריות</option>';
+            if (mode === 'to_category' && cats.length > 0) {
+                const valid = prev && cats.some(c => String(c.id) === prev);
+                if (!valid) {
+                    sel.value = String(cats[0].id);
+                }
+            }
+        }
+    }
+
+    window.onCarryOverModeChange = async function(mode) {
+        const m = normalizeCarryOverMode(mode);
+        let catId = state.carryOverCatId;
+        if (m === 'to_category') {
+            const sel = document.getElementById('carryOverCatSelect');
+            catId = (sel && sel.value) || state.carryOverCatId
+                || ((state.expenseCategories || [])[0] && String((state.expenseCategories || [])[0].id))
+                || null;
+        } else {
+            catId = null;
+        }
+        try {
+            await persistCarryOverSettings(m, catId);
+            syncCarryOverPolicyUI();
+            if (typeof render === 'function') render();
+            window.showToast('נשמר', 'check');
+        } catch (e) {
+            console.error(e);
+            window.showToast('שגיאה בשמירה', 'circle-xmark');
+        }
+    };
+
+    window.onCarryOverCatChange = async function() {
+        const sel = document.getElementById('carryOverCatSelect');
+        const catId = sel && sel.value ? sel.value : null;
+        if (!catId) return;
+        try {
+            await persistCarryOverSettings('to_category', catId);
+            if (typeof render === 'function') render();
+            window.showToast('נשמר', 'check');
+        } catch (e) {
+            console.error(e);
+            window.showToast('שגיאה בשמירה', 'circle-xmark');
+        }
+    };
+
     function renderCategoriesListModal() {
         const list = document.getElementById('categoriesList');
         if (!list) return;
@@ -8419,6 +8593,8 @@
                 summaryBar.classList.add('hidden');
             }
         }
+
+        syncCarryOverPolicyUI();
 
         // --- Render Inline Adding Row ---
         if (_isInlineAdding) {
@@ -9098,6 +9274,11 @@
 
             // 2. Clear remainder flag if any
             await persistCatRemainder(targetId, false);
+
+            // 2b. If this was the carry-over target category, fall back to reset
+            if (state.carryOverCatId && String(state.carryOverCatId) === String(targetId)) {
+                await persistCarryOverSettings('reset', null);
+            }
 
             // 3. Delete the category itself
             const { error: catErr } = await sbClient.from('expense_categories')
