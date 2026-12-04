@@ -13869,7 +13869,12 @@
         if (state.currentView !== 'stats') return;
         const startDay = state.budget.cycleStartDay || 1;
         state.stats.startDay = startDay;
-        if (forceRepopulateMonths) state.stats.specificMonth = '';
+        if (forceRepopulateMonths) {
+            state.stats.specificMonth = '';
+        } else {
+            const sel = document.getElementById('specificMonthSelect');
+            if (sel && sel.value) state.stats.specificMonth = sel.value;
+        }
         const monthVal = populateStatsMonthSelect();
         if (!monthVal) return;
         const m = monthVal.split('-');
@@ -14513,15 +14518,39 @@
         }
     };
 
-    function calculateDynamicMonthlyAverage(txs) {
-        if (!txs || txs.length === 0) return 0;
-        const sorted = [...txs].sort((a,b) => parseLocalDate(a.date) - parseLocalDate(b.date));
-        const start = parseLocalDate(sorted[0].date);
-        const end = parseLocalDate(sorted[sorted.length - 1].date);
-        const diffMs = end - start;
-        const diffDays = Math.max(1, diffMs / (1000 * 60 * 60 * 24) + 1);
-        const total = sorted.reduce((sum, tx) => sum + safeParseFloat(tx.amount), 0);
-        return (total / diffDays) * 30.4375;
+    /** Average of monthly bar totals; current calendar month weighted by days elapsed / days in month. */
+    function calculateDynamicMonthlyAverage(monthlyTotals, monthKeys) {
+        if (!monthlyTotals || !monthlyTotals.length || !monthKeys || !monthKeys.length) return 0;
+        const now = new Date();
+        now.setHours(0, 0, 0, 0);
+        const currentKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+        let sum = 0;
+        let weight = 0;
+        for (let i = 0; i < monthKeys.length; i++) {
+            const key = monthKeys[i];
+            if (!key || key > currentKey) continue;
+            sum += Number(monthlyTotals[i]) || 0;
+            if (key === currentKey) {
+                const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+                const elapsed = Math.min(daysInMonth, Math.max(1, now.getDate()));
+                weight += elapsed / daysInMonth;
+            } else {
+                weight += 1;
+            }
+        }
+        return weight > 0 ? sum / weight : 0;
+    }
+
+    function sumStackedMonthTotals(datasets) {
+        if (!datasets.length) return [];
+        const n = (datasets[0].allData || datasets[0].data || []).length;
+        const totals = new Array(n).fill(0);
+        datasets.forEach(ds => {
+            const arr = ds.allData || ds.data || [];
+            for (let i = 0; i < n; i++) totals[i] += Number(arr[i]) || 0;
+        });
+        return totals;
     }
 
     let _catHidden = new Set();
@@ -14721,7 +14750,8 @@
                         fill: true,
                         data: _fixedTrendHidden.has(i) ? ds.data.map(() => 0) : ds.allData
                     }));
-                    const dynamicAvg = calculateDynamicMonthlyAverage(allTxs);
+                    const visibleForAvg = datasets.filter((_, i) => !_fixedTrendHidden.has(i));
+                    const dynamicAvg = calculateDynamicMonthlyAverage(sumStackedMonthTotals(visibleForAvg), months.sorted);
                     fixedStackedTrendChartInstance = new Chart(stackedCtx, {
                         type: 'bar',
                         plugins: [_stackedTotalPlugin, _averageLinePlugin],
@@ -14972,7 +15002,8 @@
                         fill: true,
                         data: _plannedTrendHidden.has(i) ? ds.data.map(() => 0) : ds.allData
                     }));
-                    const dynamicAvg = calculateDynamicMonthlyAverage(allTxs);
+                    const visibleForAvg = datasets.filter((_, i) => !_plannedTrendHidden.has(i));
+                    const dynamicAvg = calculateDynamicMonthlyAverage(sumStackedMonthTotals(visibleForAvg), months.sorted);
                     plannedStackedTrendChartInstance = new Chart(stackedCtx, {
                         type: 'bar',
                         plugins: [_stackedTotalPlugin, _averageLinePlugin],
@@ -15336,10 +15367,11 @@
 
                 if (monthlyTotals.some(v => v > 0)) {
                     const color = key === 'לא מקוטלג' ? '#cbd5e1' : groupConfigs[key].colorHex;
+                    const rounded = monthlyTotals.map(v => Math.round(v));
                     datasets.push({
                         label: key,
-                        data: monthlyTotals.map(v => Math.round(v)),
-                        allData: monthlyTotals.map(v => Math.round(v)),
+                        data: rounded,
+                        allData: rounded,
                         borderColor: color,
                         backgroundColor: color + '22',
                         borderWidth: 2,
@@ -15347,7 +15379,7 @@
                         pointHoverRadius: 5,
                         tension: 0.3,
                         fill: false,
-                        avg: calculateDynamicMonthlyAverage(groupTxs)
+                        avg: calculateDynamicMonthlyAverage(rounded, sortedMonths)
                     });
                 }
             });
@@ -15374,7 +15406,8 @@
                         fill: true,
                         data: _catTrendHidden.has(i) ? ds.data.map(() => 0) : ds.allData
                     }));
-                    const dynamicAvg = calculateDynamicMonthlyAverage(allTxs);
+                    const visibleForAvg = datasets.filter((_, i) => !_catTrendHidden.has(i));
+                    const dynamicAvg = calculateDynamicMonthlyAverage(sumStackedMonthTotals(visibleForAvg), sortedMonths);
                     window._catStackedTrendChartInstance = new Chart(stackedCtx, {
                         type: 'bar',
                         plugins: [_stackedTotalPlugin, _averageLinePlugin],
